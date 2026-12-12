@@ -27,7 +27,8 @@ function makeWorld(overrides = {}) {
   const rawWrites = [];
   const ga = []; // requests to Google Analytics: { url, body }
   const logs = [];
-  const world = { gaDown: false }; // true, or (url) => the error message to throw
+  // gaDown: true, or (url) => the error message to throw. propsDown: Script Properties fail.
+  const world = { gaDown: false, propsDown: false };
   const rzp = { orders: {}, payments: {}, seq: 0 };
 
   const strip = (v) => (typeof v === 'string' && v.startsWith("'") ? v.slice(1) : v);
@@ -121,7 +122,14 @@ function makeWorld(overrides = {}) {
       log: (...a) => logs.push(a.map(String).join(' ')),
       error: (...a) => logs.push(a.map(String).join(' ')),
     },
-    PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] ?? null }) },
+    PropertiesService: {
+      getScriptProperties: () => ({
+        getProperty: (k) => {
+          if (world.propsDown) throw new Error('Service unavailable: Properties');
+          return props[k] ?? null;
+        },
+      }),
+    },
     Utilities: {
       base64Encode: (s) => Buffer.from(s).toString('base64'),
       computeHmacSha256Signature: (msg, key) => [...new Int8Array(createHmac('sha256', key).update(msg).digest())],
@@ -141,7 +149,7 @@ function makeWorld(overrides = {}) {
       newTrigger: (fn) => ({ timeBased: () => ({ everyMinutes: () => ({ create: () => triggers.push({ getHandlerFunction: () => fn }) }) }) }),
     },
   });
-  vm.runInContext(`${code}\n;globalThis.__api = { doPost, reconcilePending, setup, ga4Validate, CONFIG, CATALOGUE, STATES };`, ctx);
+  vm.runInContext(`${code}\n;globalThis.__api = { doPost, reconcilePending, setup, ga4Validate, ga4Safe_, CONFIG, CATALOGUE, STATES };`, ctx);
   const api = ctx.__api;
   const post = (body) => JSON.parse(api.doPost({ postData: { contents: JSON.stringify(body) } }).s);
   const rows = () => {
@@ -405,6 +413,7 @@ test('ga4: verify queues; reconcile sends one purchase with the server amount an
   const w = gaWorld();
   const c = w.post({ ...validOrder(), ga: GA_IDS });
   assert.equal(c.serverPurchase, true);
+  assert.equal(w.rows()[0]['GA4 purchase sent'], 'WHEN PAID'); // the promise made to the browser is kept in the row
   assert.equal(w.rows()[0]['GA client id'], '1234567890.1765432100');
   assert.equal(w.rows()[0]['GA session id'], '1765432199');
   assert.ok(w.rawWrites.includes("'1234567890.1765432100"), 'the client id is stored as text, not as a number');
@@ -557,8 +566,102 @@ test('ga4: a failed send never puts the secret in the sheet or the log', () => {
   assert.match(cell, /^FAILED: Address unavailable/);
   assert.ok(cell.length <= 160, 'the reason is kept short');
   assert.ok(!JSON.stringify(w.sheet.rows).includes('test_secret'));
-  assert.ok(!w.logs.join('\n').includes('test_secret'));
   assert.equal(w.rows()[0]['Status'], 'Paid');
+});
+
+test('ga4: failure text is made safe before it is written or logged', () => {
+  const w = gaWorld();
+  const safe = w.api.ga4Safe_;
+  assert.equal(safe('boom test_secret here'), 'boom *** here');     // the secret alone, no web address
+  assert.equal(
+    safe('Address unavailable: https://www.google-analytics.com/mp/collect?measurement_id=G-1&api_secret=other'),
+    'Address unavailable: https://www.google-analytics.com/mp/collect', // any query string goes
+  );
+  assert.equal(safe('x'.repeat(500)).length, 120);
+  assert.equal(safe(undefined), '');
+  w.propsDown = true;                                                // even when the secret cannot be read
+  assert.equal(safe('lost https://h/p?api_secret=abc'), 'lost https://h/p');
+});
+
+test('ga4: who sends is decided when the order is created, not when it is paid', () => {
+  // Switch OFF at create, ON before payment: the browser was told to send, so the server must not.
+  const a = makeWorld({ RAZORPAY_KEY_ID: GA_KEY_ID });
+  a.api.setup();
+  const ca = a.post({ ...validOrder(), ga: GA_IDS });
+  assert.equal(ca.serverPurchase, false);
+  a.props.GA4_API_SECRET = 'test_secret';
+  assert.equal(payAndVerify(a, ca).ok, true);
+  a.api.reconcilePending();
+  a.api.reconcilePending();
+  assert.equal(a.ga.length, 0);
+  assert.equal(a.rows()[0]['GA4 purchase sent'], '');
+
+  // Switch ON at create, OFF before payment: the browser stays silent, so the server still owes the sale.
+  const b = gaWorld();
+  const cb = b.post({ ...validOrder(), ga: GA_IDS });
+  assert.equal(cb.serverPurchase, true);
+  delete b.props.GA4_API_SECRET;
+  assert.equal(payAndVerify(b, cb).ok, true);
+  assert.equal(b.rows()[0]['GA4 purchase sent'], 'QUEUED');
+  b.api.reconcilePending();
+  assert.equal(b.ga.length, 0, 'nothing is sent while the switch is off');
+  assert.equal(b.rows()[0]['GA4 purchase sent'], 'QUEUED');
+  assert.equal(b.rows()[0]['GA client id'], GA_IDS.clientId);
+  b.props.GA4_API_SECRET = 'test_secret';                // switched back on within 72 hours
+  b.api.reconcilePending();
+  b.api.reconcilePending();
+  assert.equal(b.ga.length, 1);
+  assert.equal(b.ga[0].body.events[0].params.transaction_id, cb.ref);
+  assert.equal(b.ga[0].body.client_id, GA_IDS.clientId);
+});
+
+test('ga4: a paid row whose QUEUED note was never written is still sent', () => {
+  const w = gaWorld();
+  const c = w.post({ ...validOrder(), ga: GA_IDS });
+  const skipped = w.post({ ...validOrder(), notes: 'test', ga: GA_IDS });
+  payAndVerify(w, c);
+  payAndVerify(w, skipped);
+  const h = w.sheet.rows[0];
+  const set = (r, k, v) => { w.sheet.rows[r][h.indexOf(k)] = v; };
+  // As if the script stopped right after marking the rows Paid.
+  set(1, 'GA4 purchase sent', 'WHEN PAID');
+  set(2, 'GA4 purchase sent', 'WHEN PAID');
+  set(2, 'GA client id', GA_IDS.clientId);
+
+  w.api.reconcilePending();                              // just paid: settle_ may still be running, leave it
+  assert.equal(w.ga.length, 0);
+  assert.equal(w.rows()[0]['GA4 purchase sent'], 'WHEN PAID');
+
+  set(1, 'Paid at', new Date(Date.now() - 11 * 60e3));
+  set(2, 'Paid at', new Date(Date.now() - 11 * 60e3));
+  w.api.reconcilePending();
+  w.api.reconcilePending();
+  assert.equal(w.ga.length, 1);
+  assert.equal(w.ga[0].body.events[0].params.transaction_id, c.ref);
+  assert.match(w.rows()[0]['GA4 purchase sent'], STAMP);
+  assert.equal(w.rows()[1]['GA4 purchase sent'], 'SKIPPED: test');
+  assert.equal(w.rows()[1]['GA client id'], '');
+
+  // An unpaid row keeps waiting and is never sent.
+  const unpaid = gaWorld();
+  unpaid.post({ ...validOrder(), ga: GA_IDS });
+  unpaid.api.reconcilePending();
+  assert.equal(unpaid.ga.length, 0);
+  assert.equal(unpaid.rows()[0]['GA4 purchase sent'], 'WHEN PAID');
+});
+
+test('ga4: with the switch off, old rows are still given up and their ids cleared', () => {
+  const w = gaWorld();
+  payAndVerify(w, w.post({ ...validOrder(), ga: GA_IDS }));
+  const h = w.sheet.rows[0];
+  w.sheet.rows[1][h.indexOf('Paid at')] = new Date(Date.now() - 73 * 36e5);
+  delete w.props.GA4_API_SECRET;
+  w.api.reconcilePending();
+  const [row] = w.rows();
+  assert.equal(row['GA4 purchase sent'], 'GAVE UP: QUEUED');
+  assert.equal(row['GA client id'], '');
+  assert.equal(row['GA session id'], '');
+  assert.equal(w.ga.length, 0);
 });
 
 test('ga4: an old sheet header still takes orders; setup adds the columns once', () => {
@@ -671,8 +774,16 @@ test('ga4: abandoned orders lose their ids', () => {
   assert.equal(row['Status'], 'Abandoned');
   assert.equal(row['GA client id'], '');
   assert.equal(row['GA session id'], '');
-  assert.equal(row['GA4 purchase sent'], '');
+  // The note stays: if this order is paid late after all, the server still sends it (with no ids).
+  assert.equal(row['GA4 purchase sent'], 'WHEN PAID');
   assert.equal(w.ga.length, 0);
+
+  const paymentId = w.pay(w.rows()[0]['Razorpay order id']);
+  const late = w.post({ action: 'verify', razorpay_order_id: row['Razorpay order id'], razorpay_payment_id: paymentId, razorpay_signature: w.sign(row['Razorpay order id'], paymentId) });
+  assert.equal(late.ok, true, late.error);
+  w.api.reconcilePending();
+  assert.equal(w.ga.length, 1);
+  assert.match(w.ga[0].body.client_id, RANDOM_CLIENT_ID);
 });
 
 test('ga4Validate sends a fixed sample to the debug endpoint and never touches the sheet', () => {

@@ -116,7 +116,9 @@ website sends it, as before.
    step 3 above: **Manage deployments → ✏ → New version**).
 2. Choose **`setup`** and press **Run** once. Three columns appear at the right
    of the Orders tab: **GA client id**, **GA session id**, **GA4 purchase sent**.
-   Old rows keep blank cells and are never sent.
+   Old rows keep blank cells and are never sent. Then open **Triggers** (clock
+   icon) and check there is exactly one `reconcilePending` trigger: two would
+   send each sale twice.
 3. Choose **`ga4Validate`** and press **Run**, then open **Execution log**. It
    sends one made-up sale to Google's checking address and writes nothing to
    the sheet. Expected log: `{"validationMessages": []}`. Anything else in that
@@ -132,7 +134,8 @@ website sends it, as before.
 ### Reading the "GA4 purchase sent" column
 | Cell | Meaning |
 |---|---|
-| blank | Never queued: paid before the switch went on, or not paid |
+| blank | Not the script's to send: ordered while the switch was off (the website sends it), or from before this change |
+| `WHEN PAID` | Ordered, not paid yet. The script sends the sale once it is paid |
 | `QUEUED` | Paid. It is sent on the next 10-minute run |
 | a time, e.g. `2026-12-14 16:20` | Sent to Google Analytics at that time |
 | `FAILED: …` | Google could not be reached. It is tried again every 10 minutes |
@@ -141,7 +144,10 @@ website sends it, as before.
 
 The two id columns hold the buyer's Google Analytics ids only between the order
 and the send, so Google can credit the sale to the visit it came from. They are
-blanked once the sale is sent, skipped, given up or abandoned. A buyer who chose
+blanked once the sale is sent, skipped, given up or abandoned. Who sends a sale
+(the script or the website) is fixed when the order is created and noted in the
+row, so flipping the switch while someone is paying never counts a sale twice.
+A buyer who chose
 "Only necessary" on the cookie banner sends no ids: the sale is still counted,
 and is linked to no visit.
 
@@ -153,8 +159,9 @@ Analytics (Realtime within about 30 minutes; Monetization → Transactions withi
 ### Switching it off (rollback)
 Delete the `GA4_API_SECRET` property. No redeploy is needed. The script stops
 sending at once, and the website sends the sale from the browser again for
-every new order. Rows that were still `QUEUED` or `FAILED` stay as they are;
-they are sent if the property comes back within 72 hours of the payment.
+every new order. Rows already marked `WHEN PAID`, `QUEUED` or `FAILED` are
+still the script's: they are sent if the property comes back within 72 hours of
+the payment. After 72 hours they are marked `GAVE UP` and their ids are blanked.
 
 ## WhatsApp messages
 

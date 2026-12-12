@@ -74,14 +74,17 @@ const COLUMNS = [
 
 const STATUS = { PENDING: 'Awaiting payment', PAID: 'Paid', ABANDONED: 'Abandoned' };
 
-// The three Google Analytics columns. "GA4 purchase sent" holds: blank (never
-// queued), QUEUED, a time (sent), "FAILED: why" (tried again every 10 minutes),
-// "GAVE UP: why" (still failing after 72 hours) or "SKIPPED: test".
+// The three Google Analytics columns. "GA4 purchase sent" holds: blank (the
+// browser sends this sale, or it is from before the switch), WHEN PAID (not
+// paid yet; the browser was told this script sends it), QUEUED, a time (sent),
+// "FAILED: why" (tried again every 10 minutes), "GAVE UP: why" (still failing
+// after 72 hours) or "SKIPPED: test".
 // The two ids come from the buyer's browser and are blanked once used.
 const GA = {
   CLIENT: 'GA client id',
   SESSION: 'GA session id',
   SENT: 'GA4 purchase sent',
+  WHEN_PAID: 'WHEN PAID',
   QUEUED: 'QUEUED',
   SKIPPED: 'SKIPPED: test',
   FAILED: 'FAILED',
@@ -125,9 +128,16 @@ function createOrder_(input) {
   if (str_(input.website)) throw new UserError('Could not place this order.'); // honeypot
   const o = validateOrder_(input);
   const ref = newRef_();
+  // Who tells Google Analytics about this sale is decided here, once, and
+  // written in the row ("WHEN PAID"), because the browser acts on this answer.
   // The server owns "purchase" only when it is switched on and the sheet has
-  // the column to queue it in. The ids are kept only in that case.
-  const serverPurchase = ga4On_() && header_(sheet_()).indexOf(GA.SENT) !== -1;
+  // the column to note it in. The ids are kept only in that case.
+  let serverPurchase = false;
+  try {
+    serverPurchase = ga4On_() && header_(sheet_()).indexOf(GA.SENT) !== -1;
+  } catch (err) {
+    console.error(`ga4 create: ${ga4Safe_(err && err.message)}`); // the browser sends it, as before
+  }
   const ga = serverPurchase ? gaIds_(input) : { clientId: '', sessionId: '' };
 
   const rzpOrder = razorpay_('post', '/orders', {
@@ -167,6 +177,7 @@ function createOrder_(input) {
     'Razorpay order id': rzpOrder.id,
     'GA client id': ga.clientId,
     'GA session id': ga.sessionId,
+    'GA4 purchase sent': serverPurchase ? GA.WHEN_PAID : '',
   });
 
   return {
@@ -361,6 +372,7 @@ function reconcilePending() {
         settle_(orderId, paid.id);
       } else if (now - new Date(rec['Created at']).getTime() > CONFIG.ABANDON_AFTER_HOURS * 36e5) {
         // An order that was never paid has no use for the buyer's Google Analytics ids.
+        // Its "WHEN PAID" note stays: if it is paid late after all, the sale is still sent.
         const hasIds = rec[GA.CLIENT] || rec[GA.SESSION];
         setCells_(sh, { rowNumber: r + 1, header: header },
           Object.assign({ 'Status': STATUS.ABANDONED }, hasIds ? blankGaIds_(header) : {}));
@@ -414,19 +426,29 @@ function blankGaIds_(header) {
   return blank;
 }
 
-/** Called once, when a row turns Paid. Only marks the row; sends nothing. */
+/** Test orders are never sent: the Note has the word "test", or Razorpay is in test mode. */
+function ga4IsTest_(record) {
+  const keyId = (PropertiesService.getScriptProperties().getProperty('RAZORPAY_KEY_ID') || '').trim();
+  return /\btest\b/i.test(String(record['Note'] || '')) || keyId.indexOf('rzp_test_') === 0;
+}
+
+/**
+ * Called once, when a row turns Paid. Only marks the row; sends nothing.
+ * It goes by what create promised the browser ("WHEN PAID" in the row), not
+ * by the switch as it is now: flipping the switch between order and payment
+ * must not make a sale count twice or not at all.
+ */
 function queueGa4_(sh, found, record) {
   if (found.header.indexOf(GA.SENT) === -1) return; // old sheet: run setup() once
-  if (!ga4On_()) {
-    // Switched off after this order was created: do not keep its ids.
-    if (record[GA.CLIENT] || record[GA.SESSION]) setCells_(sh, found, blankGaIds_(found.header));
-    return;
-  }
-  const keyId = (PropertiesService.getScriptProperties().getProperty('RAZORPAY_KEY_ID') || '').trim();
-  const isTest = /\btest\b/i.test(String(record['Note'] || '')) || keyId.indexOf('rzp_test_') === 0;
+  if (String(record[GA.SENT] || '') !== GA.WHEN_PAID) return; // the browser sends this one
   const update = {};
-  update[GA.SENT] = isTest ? GA.SKIPPED : GA.QUEUED;
-  setCells_(sh, found, isTest ? Object.assign(update, blankGaIds_(found.header)) : update);
+  if (ga4IsTest_(record)) {
+    update[GA.SENT] = GA.SKIPPED;
+    Object.assign(update, blankGaIds_(found.header));
+  } else {
+    update[GA.SENT] = GA.QUEUED;
+  }
+  setCells_(sh, found, update);
 }
 
 function ga4Payload_(record) {
@@ -469,10 +491,15 @@ function ga4Url_(path, secret) {
     `&api_secret=${encodeURIComponent(secret)}`;
 }
 
-/** Removes the API secret from any text. */
+/** Removes the API secret from any text. Never throws: it runs inside error handlers. */
 function ga4Scrub_(text) {
   const s = String(text == null ? '' : text);
-  const secret = ga4Secret_();
+  let secret = '';
+  try {
+    secret = ga4Secret_();
+  } catch (_) {
+    return s.replace(/\?\S*/g, ''); // cannot read the secret: drop every query string instead
+  }
   return secret ? s.split(secret).join('***').split(encodeURIComponent(secret)).join('***') : s;
 }
 
@@ -537,24 +564,41 @@ function sendGa4_(payload) {
   }
 }
 
-/** Sends every queued row. `data` is the whole sheet, header first. */
+/**
+ * Sends every queued row. `data` is the whole sheet, header first.
+ * With the switch off nothing is sent, but rows past 72 hours are still given
+ * up and their ids blanked, so ids never stay in the sheet for good.
+ */
 function sendQueuedGa4_(sh, data) {
   const header = data[0] || [];
   const c = header.indexOf(GA.SENT);
-  if (c === -1 || !ga4On_()) return;
+  if (c === -1) return;
 
+  const on = ga4On_();
   const now = Date.now();
   for (let r = 1; r < data.length; r++) {
-    // Only rows this script queued, or whose last try failed. Old Paid rows
-    // have a blank cell and are never sent.
-    const state = String(data[r][c] || '');
-    if (state !== GA.QUEUED && state.indexOf(GA.FAILED) !== 0) continue;
+    // Only rows this script owns: waiting, queued, or failed last time. Old
+    // Paid rows have a blank cell and are never sent.
+    let state = String(data[r][c] || '');
+    if (state !== GA.WHEN_PAID && state !== GA.QUEUED && state.indexOf(GA.FAILED) !== 0) continue;
     const rec = toRecord_(header, data[r]);
     try {
-      const update = {};
       const paidAt = new Date(rec['Paid at']).getTime();
-      if (isFinite(paidAt) && now - paidAt > CONFIG.GA4_MAX_AGE_HOURS * 36e5) {
+      if (state === GA.WHEN_PAID) {
+        // Normally settle_() turns WHEN PAID into QUEUED. If it stopped just
+        // after marking the row Paid, pick the row up here. Wait 10 minutes
+        // first, so a settle_() that is still running is never overtaken.
+        if (rec['Status'] !== STATUS.PAID || !isFinite(paidAt) || now - paidAt < 10 * 60e3) continue;
+        state = ga4IsTest_(rec) ? GA.SKIPPED : GA.QUEUED;
+      }
+
+      const update = {};
+      if (state === GA.SKIPPED) {
+        update[GA.SENT] = GA.SKIPPED;
+      } else if (isFinite(paidAt) && now - paidAt > CONFIG.GA4_MAX_AGE_HOURS * 36e5) {
         update[GA.SENT] = `${GA.GAVE_UP}: ${state}`.slice(0, 160); // too old for Google to accept
+      } else if (!on) {
+        continue; // switched off: keep the row for when the switch comes back
       } else {
         update[GA.SENT] = sendGa4_(ga4Payload_(rec));
       }

@@ -64,13 +64,17 @@ Key events in GA4: `purchase` (set). Candidate: `generate_lead`.
 ### How `purchase` is sent
 
 The switch is one Script Property on the order server, `GA4_API_SECRET`
-(see `order-pipeline/README.md`). There is always exactly one sender.
+(see `order-pipeline/README.md`). Each order has exactly one sender. It is
+chosen when the order is created, from the switch at that moment, and noted
+in the order row, so flipping the switch while someone is paying changes
+nothing for that order.
 
-- **Switch on:** when a payment settles, the server marks the order row
-  `QUEUED`. Its 10-minute run then sends `purchase` to GA4 and writes the
-  time in the row's "GA4 purchase sent" column. The server tells the
-  checkout page (`serverPurchase: true`), and the page does not send
-  `purchase` itself. A blocked or closed browser can no longer lose an order.
+- **Switch on:** the server tells the checkout page it owns the sale
+  (`serverPurchase: true`) and notes `WHEN PAID` in the row's "GA4 purchase
+  sent" column; the page does not send `purchase` itself. When the payment
+  settles the row becomes `QUEUED`. The server's 10-minute run then sends
+  `purchase` to GA4 and writes the time in that column. A blocked or closed
+  browser can no longer lose an order.
 - **Switch off** (property deleted): the browser sends `purchase`, as it
   did before 12 Dec 2026.
 - **Link to the visit:** when Google Analytics is running in the buyer's
@@ -123,7 +127,8 @@ The switch is one Script Property on the order server, `GA4_API_SECRET`
    GA4 is for behaviour and funnels.
 3. **Reconcile weekly**: paid orders in the sheet vs `purchase` in GA4.
    With the server switch on they should match. Every real Paid row should
-   show a time in "GA4 purchase sent"; look into any `FAILED` or `GAVE UP`.
+   show a time in "GA4 purchase sent"; look into any `FAILED`, `GAVE UP` or
+   `SKIPPED` (a real order whose Note has the word "test" is skipped too).
    With the switch off, expect GA4 to be lower (ad blockers, closed tabs).
 4. **Test orders are marked** in the sheet's Note column with the word
    "test" and excluded. The server does not send them to GA4.
