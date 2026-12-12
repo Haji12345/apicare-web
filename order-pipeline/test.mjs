@@ -14,9 +14,10 @@ const here = new URL('.', import.meta.url);
 const code = readFileSync(new URL('Code.gs', here), 'utf8');
 const { honey } = await import(new URL('../src/data/honey.js', here));
 const { indianStates } = await import(new URL('../src/data/india.js', here));
-const { shop } = await import(new URL('../src/data/site.js', here));
+const { shop, analytics } = await import(new URL('../src/data/site.js', here));
 
 const KEY_ID = 'rzp_test_abc';
+const GA_KEY_ID = 'rzp_ga_abc'; // not a test key, so the GA4 purchase is not skipped
 const SECRET = 'test_secret_123';
 
 // ---------------------------------------------------------------- fakes
@@ -24,6 +25,9 @@ function makeWorld(overrides = {}) {
   const props = { RAZORPAY_KEY_ID: KEY_ID, RAZORPAY_KEY_SECRET: SECRET, NOTIFY_EMAIL: 'owner@apicare.test', ...overrides };
   const mail = [];
   const rawWrites = [];
+  const ga = []; // requests to Google Analytics: { url, body }
+  const logs = [];
+  const world = { gaDown: false }; // true, or (url) => the error message to throw
   const rzp = { orders: {}, payments: {}, seq: 0 };
 
   const strip = (v) => (typeof v === 'string' && v.startsWith("'") ? v.slice(1) : v);
@@ -62,8 +66,15 @@ function makeWorld(overrides = {}) {
   const reply = (code, body) => ({ getResponseCode: () => code, getContentText: () => JSON.stringify(body) });
   const UrlFetchApp = {
     fetch(url, opts) {
+      if (url.startsWith('https://www.google-analytics.com/')) {
+        if (world.gaDown) throw new Error(typeof world.gaDown === 'function' ? world.gaDown(url) : 'timeout');
+        ga.push({ url, body: JSON.parse(opts.payload) });
+        return url.includes('/debug/') ? reply(200, { validationMessages: [] }) : reply(204, {});
+      }
       const auth = Buffer.from(opts.headers.Authorization.replace('Basic ', ''), 'base64').toString();
-      if (auth !== `${KEY_ID}:${SECRET}`) return reply(401, { error: { description: 'bad auth' } });
+      if (auth !== `${KEY_ID}:${SECRET}` && auth !== `${GA_KEY_ID}:${SECRET}`) {
+        return reply(401, { error: { description: 'bad auth' } });
+      }
       const path = url.replace('https://api.razorpay.com/v1', '');
       const body = opts.payload ? JSON.parse(opts.payload) : null;
       let m;
@@ -106,7 +117,10 @@ function makeWorld(overrides = {}) {
 
   const triggers = [];
   const ctx = vm.createContext({
-    console: { log() {}, error() {} },
+    console: {
+      log: (...a) => logs.push(a.map(String).join(' ')),
+      error: (...a) => logs.push(a.map(String).join(' ')),
+    },
     PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] ?? null }) },
     Utilities: {
       base64Encode: (s) => Buffer.from(s).toString('base64'),
@@ -141,7 +155,7 @@ function makeWorld(overrides = {}) {
     return id;
   };
   const sign = (orderId, paymentId) => createHmac('sha256', SECRET).update(`${orderId}|${paymentId}`).digest('hex');
-  return { api, post, rows, pay, sign, mail, rawWrites, rzp, sheet, triggers };
+  return Object.assign(world, { api, post, rows, pay, sign, mail, rawWrites, rzp, sheet, triggers, ga, props, logs });
 }
 
 const validOrder = () => ({
@@ -158,6 +172,26 @@ const validOrder = () => ({
   notes: 'Gift for my mother',
   website: '',
 });
+
+// A world with the server-side GA4 purchase switched on.
+const gaWorld = (extra) => makeWorld({ RAZORPAY_KEY_ID: GA_KEY_ID, GA4_API_SECRET: 'test_secret', ...extra });
+const payAndVerify = (w, c) => {
+  const p = w.pay(c.orderId);
+  return w.post({ action: 'verify', razorpay_order_id: c.orderId, razorpay_payment_id: p, razorpay_signature: w.sign(c.orderId, p) });
+};
+const GA_IDS = { clientId: '1234567890.1765432100', sessionId: '1765432199' };
+const GA_COLUMNS = ['GA client id', 'GA session id', 'GA4 purchase sent'];
+const STAMP = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/;
+const RANDOM_CLIENT_ID = /^\d{6,10}\.\d{10}$/;
+// The Orders header as it is on the live sheet before this change.
+const OLD_COLUMNS = [
+  'Order ref', 'Created at', 'Status', 'Product', 'Size', 'Unit price (INR)', 'Quantity',
+  'Shipping (INR)', 'Total (INR)', 'Name', 'Email', 'Phone',
+  'Delivery address 1', 'Delivery address 2', 'Delivery city', 'Delivery state', 'Delivery PIN',
+  'Mailing same as delivery', 'Mailing address 1', 'Mailing address 2', 'Mailing city',
+  'Mailing state', 'Mailing PIN', 'Note', 'Razorpay order id', 'Razorpay payment id',
+  'Paid at', 'Deliver by', 'Customer emailed', 'Dispatched',
+];
 
 // ---------------------------------------------------------------- tests
 const tests = [];
@@ -350,6 +384,219 @@ test('setup: creates the sheet and exactly one reconcile trigger', () => {
   assert.equal(w.triggers.length, 1);
   assert.equal(w.sheet.rows[0][0], 'Order ref');
   assert.equal(w.mail.at(-1).to, 'owner@apicare.test');
+});
+
+// ------------------------------------------- GA4 purchase sent by the server
+test('ga4: switched off without GA4_API_SECRET', () => {
+  const w = makeWorld({ RAZORPAY_KEY_ID: GA_KEY_ID });
+  const c = w.post({ ...validOrder(), ga: GA_IDS });
+  assert.equal(c.ok, true, c.error);
+  assert.equal(c.serverPurchase, false);
+  payAndVerify(w, c);
+  w.api.reconcilePending();
+  assert.equal(w.ga.length, 0);
+  const [row] = w.rows();
+  assert.equal(row['GA4 purchase sent'], '');
+  assert.equal(row['GA client id'], '', 'ids are not kept while the switch is off');
+  assert.equal(row['GA session id'], '');
+});
+
+test('ga4: verify queues; reconcile sends one purchase with the server amount and the browser ids', () => {
+  const w = gaWorld();
+  const c = w.post({ ...validOrder(), ga: GA_IDS });
+  assert.equal(c.serverPurchase, true);
+  assert.equal(w.rows()[0]['GA client id'], '1234567890.1765432100');
+  assert.equal(w.rows()[0]['GA session id'], '1765432199');
+  assert.ok(w.rawWrites.includes("'1234567890.1765432100"), 'the client id is stored as text, not as a number');
+  assert.equal(payAndVerify(w, c).ok, true);
+  assert.equal(w.ga.length, 0);                          // verify never calls Google
+  assert.equal(w.rows()[0]['GA4 purchase sent'], 'QUEUED');
+  w.api.reconcilePending();
+  w.api.reconcilePending();                              // second run sends nothing
+  assert.equal(w.ga.length, 1);
+  const { url, body: sent } = w.ga[0];
+  assert.equal(url, 'https://www.google-analytics.com/mp/collect?measurement_id=G-V6JJSE8GGH&api_secret=test_secret');
+  assert.equal(sent.client_id, '1234567890.1765432100');
+  assert.ok(Number.isInteger(sent.timestamp_micros));
+  assert.equal(sent.timestamp_micros, w.rows()[0]['Paid at'].getTime() * 1000);
+  assert.deepEqual(sent.consent, { ad_user_data: 'DENIED', ad_personalization: 'DENIED' });
+  assert.equal(sent.events.length, 1);
+  const ev = sent.events[0];
+  assert.equal(ev.name, 'purchase');
+  assert.equal(ev.params.transaction_id, c.ref);
+  assert.equal(ev.params.value, 1300);
+  assert.equal(ev.params.currency, 'INR');
+  assert.equal(ev.params.session_id, '1765432199');
+  assert.equal(ev.params.engagement_time_msec, 1);
+  assert.deepEqual(ev.params.items, [{ item_id: 'kewzing-south', item_name: 'Kewzing, South Sikkim', item_variant: '250g', price: 650, quantity: 2 }]);
+  const [row] = w.rows();
+  assert.match(row['GA4 purchase sent'], STAMP);
+  assert.equal(row['GA client id'], '');
+  assert.equal(row['GA session id'], '');
+});
+
+test('ga4: a retried verify and many reconcile runs still send one purchase', () => {
+  const w = gaWorld();
+  const c = w.post({ ...validOrder(), ga: GA_IDS });
+  const p = w.pay(c.orderId);
+  const body = { action: 'verify', razorpay_order_id: c.orderId, razorpay_payment_id: p, razorpay_signature: w.sign(c.orderId, p) };
+  assert.equal(w.post(body).ok, true);
+  assert.equal(w.post(body).ok, true);
+  w.api.reconcilePending();
+  assert.equal(w.post(body).ok, true);                   // a late retry must not queue it again
+  w.api.reconcilePending();
+  w.api.reconcilePending();
+  assert.equal(w.ga.length, 1);
+  assert.equal(w.mail.length, 2);
+});
+
+test('ga4: orders whose browser closed are sent too', () => {
+  const w = gaWorld();
+  const c = w.post({ ...validOrder(), ga: GA_IDS });
+  w.pay(c.orderId);                                      // paid, but verify never arrived
+  w.api.reconcilePending();
+  w.api.reconcilePending();
+  assert.equal(w.rows()[0]['Status'], 'Paid');
+  assert.equal(w.ga.length, 1);
+  assert.equal(w.ga[0].body.events[0].params.transaction_id, c.ref);
+  assert.equal(w.ga[0].body.client_id, '1234567890.1765432100');
+});
+
+test('ga4: no ids → random client id, no session id', () => {
+  const w = gaWorld();
+  const c = w.post(validOrder());
+  assert.equal(c.ok, true, c.error);
+  payAndVerify(w, c);
+  w.api.reconcilePending();
+  assert.equal(w.ga.length, 1);
+  const sent = w.ga[0].body;
+  assert.match(sent.client_id, RANDOM_CLIENT_ID);
+  assert.ok(!('session_id' in sent.events[0].params));
+  assert.equal(sent.events[0].params.value, 1300);
+});
+
+test('ga4: rubbish ids from the browser are dropped', () => {
+  const w = gaWorld();
+  const rubbish = [
+    { clientId: '<script>x</script>', sessionId: 'abc'.repeat(100) },
+    'x',
+    ['1234567890.1765432100'],
+    { clientId: 1234567890.5, sessionId: { a: 1 } },
+    null,
+  ];
+  for (const ga of rubbish) {
+    const c = w.post({ ...validOrder(), ga });
+    assert.equal(c.ok, true, JSON.stringify(ga));
+    payAndVerify(w, c);
+  }
+  for (const row of w.rows()) {
+    assert.equal(row['GA client id'], '');
+    assert.equal(row['GA session id'], '');
+  }
+  w.api.reconcilePending();
+  assert.equal(w.ga.length, rubbish.length);
+  for (const { body } of w.ga) {
+    assert.match(body.client_id, RANDOM_CLIENT_ID);
+    assert.ok(!('session_id' in body.events[0].params));
+  }
+  // Each id is judged on its own: a good client id survives a bad session id.
+  const w2 = gaWorld();
+  w2.post({ ...validOrder(), ga: { clientId: GA_IDS.clientId, sessionId: '12 34' } });
+  assert.equal(w2.rows()[0]['GA client id'], GA_IDS.clientId);
+  assert.equal(w2.rows()[0]['GA session id'], '');
+});
+
+test('ga4: nothing personal is sent', () => {
+  const w = gaWorld();
+  const c = w.post({
+    ...validOrder(),
+    ga: GA_IDS,
+    mailingSame: false,
+    mailing: { line1: 'Flat 4B, Park St', line2: '', city: 'Kolkata', state: 'West Bengal', pin: '700016' },
+  });
+  payAndVerify(w, c);
+  w.api.reconcilePending();
+  assert.equal(w.ga.length, 1);
+  const wire = JSON.stringify(w.ga[0]).toLowerCase();
+  for (const bit of ['pema', '98765', 'lepcha', 'gangtok', '737101', 'mg marg', 'gift for my mother', 'example.com', 'park st', 'kolkata', '700016']) {
+    assert.ok(!wire.includes(bit), bit);
+  }
+  assert.deepEqual(Object.keys(w.ga[0].body).sort(), ['client_id', 'consent', 'events', 'timestamp_micros']);
+  assert.deepEqual(Object.keys(w.ga[0].body.events[0].params).sort(),
+    ['currency', 'engagement_time_msec', 'items', 'session_id', 'transaction_id', 'value']);
+});
+
+test('ga4: test orders are skipped', () => {
+  const w = gaWorld();
+  const c = w.post({ ...validOrder(), notes: 'This is a test', ga: GA_IDS });
+  payAndVerify(w, c);
+  w.api.reconcilePending();
+  assert.equal(w.ga.length, 0);
+  assert.equal(w.rows()[0]['GA4 purchase sent'], 'SKIPPED: test');
+  assert.equal(w.rows()[0]['GA client id'], '');
+  assert.equal(w.rows()[0]['GA session id'], '');
+
+  const real = gaWorld();                                // "test" inside another word is a real order
+  payAndVerify(real, real.post({ ...validOrder(), notes: 'My latest order, the greatest honey' }));
+  assert.equal(real.rows()[0]['GA4 purchase sent'], 'QUEUED');
+
+  const t = makeWorld({ GA4_API_SECRET: 'test_secret' }); // Razorpay test key
+  payAndVerify(t, t.post(validOrder()));
+  t.api.reconcilePending();
+  assert.equal(t.ga.length, 0);
+  assert.equal(t.rows()[0]['GA4 purchase sent'], 'SKIPPED: test');
+});
+
+test('ga4: a failed send never puts the secret in the sheet or the log', () => {
+  const w = gaWorld();
+  const c = w.post({ ...validOrder(), ga: GA_IDS });
+  payAndVerify(w, c);
+  w.gaDown = (url) => `Address unavailable: ${url}`;
+  w.api.reconcilePending();
+  const cell = w.rows()[0]['GA4 purchase sent'];
+  assert.match(cell, /^FAILED: Address unavailable/);
+  assert.ok(cell.length <= 160, 'the reason is kept short');
+  assert.ok(!JSON.stringify(w.sheet.rows).includes('test_secret'));
+  assert.ok(!w.logs.join('\n').includes('test_secret'));
+  assert.equal(w.rows()[0]['Status'], 'Paid');
+});
+
+test('ga4: an old sheet header still takes orders; setup adds the columns once', () => {
+  const w = gaWorld();
+  w.sheet.inserted = true;
+  w.sheet.rows[0] = [...OLD_COLUMNS];
+  const c = w.post({ ...validOrder(), ga: GA_IDS });
+  assert.equal(c.ok, true, c.error);
+  assert.equal(c.serverPurchase, false, 'no column to queue in yet, so the browser keeps sending purchase');
+  assert.equal(payAndVerify(w, c).ok, true);
+  assert.equal(w.rows()[0]['Status'], 'Paid');
+  assert.equal(w.mail.length, 2);
+  w.api.reconcilePending();                              // no column yet: nothing queued, nothing sent
+  assert.equal(w.ga.length, 0);
+  assert.deepEqual(w.sheet.rows[0], OLD_COLUMNS);
+
+  w.api.setup();
+  w.api.setup();
+  assert.deepEqual(w.sheet.rows[0], [...OLD_COLUMNS, ...GA_COLUMNS]);
+  w.api.reconcilePending();                              // the old Paid row is history: never sent
+  assert.equal(w.ga.length, 0);
+
+  const c2 = w.post({ ...validOrder(), ga: GA_IDS });    // new orders use the new columns
+  assert.equal(c2.serverPurchase, true);
+  payAndVerify(w, c2);
+  w.api.reconcilePending();
+  assert.equal(w.ga.length, 1);
+  assert.equal(w.ga[0].body.events[0].params.transaction_id, c2.ref);
+});
+
+test('ga4: a new sheet gets the three columns', () => {
+  const w = makeWorld();
+  w.api.setup();
+  assert.deepEqual(w.sheet.rows[0], [...OLD_COLUMNS, ...GA_COLUMNS]);
+});
+
+test('config: GA4 measurement id matches the website', () => {
+  assert.equal(makeWorld().api.CONFIG.GA4_MEASUREMENT_ID, analytics.ga4Id);
 });
 
 let failed = 0;

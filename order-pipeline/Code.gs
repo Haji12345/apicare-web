@@ -14,11 +14,15 @@
  *
  *   Every 10 minutes reconcilePending() catches payments whose browser closed
  *   before "verify" ran, and marks unpaid rows older than 48h "Abandoned".
+ *   The same run tells Google Analytics about each newly paid order (a
+ *   "purchase" event, sent from here so a blocked browser cannot lose it).
  *
  * Secrets live in Project Settings → Script Properties, never in this file:
  *   RAZORPAY_KEY_ID       rzp_test_… while testing, rzp_live_… when live
  *   RAZORPAY_KEY_SECRET   Razorpay Dashboard → Account & Settings → API Keys
  *   NOTIFY_EMAIL          where new-order alerts go, e.g. hello@apicare.co.in
+ *   GA4_API_SECRET        optional. Set it and this script sends "purchase" to
+ *                         Google Analytics; delete it and the browser does again.
  *
  * Setup: order-pipeline/README.md. Tests: node order-pipeline/test.mjs
  * ============================================================================
@@ -35,6 +39,7 @@ const CONFIG = {
   BRAND: 'ApiCare',
   SITE_URL: 'https://www.apicare.co.in',
   WHATSAPP: '+91 79080 90298',
+  GA4_MEASUREMENT_ID: 'G-V6JJSE8GGH', // must match analytics.ga4Id in src/data/site.js
 };
 
 // Prices are set here, never taken from the browser. Must match the
@@ -63,9 +68,24 @@ const COLUMNS = [
   'Mailing same as delivery', 'Mailing address 1', 'Mailing address 2', 'Mailing city',
   'Mailing state', 'Mailing PIN', 'Note', 'Razorpay order id', 'Razorpay payment id',
   'Paid at', 'Deliver by', 'Customer emailed', 'Dispatched',
+  'GA client id', 'GA session id', 'GA4 purchase sent',
 ];
 
 const STATUS = { PENDING: 'Awaiting payment', PAID: 'Paid', ABANDONED: 'Abandoned' };
+
+// The three Google Analytics columns. "GA4 purchase sent" holds: blank (never
+// queued), QUEUED, a time (sent), "FAILED: why" or "SKIPPED: test".
+// The two ids come from the buyer's browser and are blanked once used.
+const GA = {
+  CLIENT: 'GA client id',
+  SESSION: 'GA session id',
+  SENT: 'GA4 purchase sent',
+  QUEUED: 'QUEUED',
+  SKIPPED: 'SKIPPED: test',
+  FAILED: 'FAILED',
+  CLIENT_ID: /^\d{1,20}\.\d{1,20}$/,
+  SESSION_ID: /^\d{1,20}$/,
+};
 
 /** An error whose message is safe to show the customer. */
 class UserError extends Error {}
@@ -102,6 +122,10 @@ function createOrder_(input) {
   if (str_(input.website)) throw new UserError('Could not place this order.'); // honeypot
   const o = validateOrder_(input);
   const ref = newRef_();
+  // The server owns "purchase" only when it is switched on and the sheet has
+  // the column to queue it in. The ids are kept only in that case.
+  const serverPurchase = ga4On_() && header_(sheet_()).indexOf(GA.SENT) !== -1;
+  const ga = serverPurchase ? gaIds_(input) : { clientId: '', sessionId: '' };
 
   const rzpOrder = razorpay_('post', '/orders', {
     amount: o.total * 100, // paise
@@ -138,6 +162,8 @@ function createOrder_(input) {
     'Mailing PIN': m.pin,
     'Note': o.notes,
     'Razorpay order id': rzpOrder.id,
+    'GA client id': ga.clientId,
+    'GA session id': ga.sessionId,
   });
 
   return {
@@ -149,6 +175,7 @@ function createOrder_(input) {
     keyId: prop_('RAZORPAY_KEY_ID'),
     description: `${o.productName} · ${o.size} × ${o.quantity}`,
     prefill: { name: o.name, email: o.email, contact: o.phone },
+    serverPurchase: serverPurchase, // true → the browser must not send "purchase" itself
   };
 }
 
@@ -295,6 +322,14 @@ function settle_(orderId, paymentId) {
     } catch (err) {
       console.error(err);
     }
+
+    // Last, and never allowed to fail the order: note that Google Analytics
+    // still has to hear about this sale. reconcilePending() does the sending.
+    try {
+      queueGa4_(sh, found, record);
+    } catch (err) {
+      console.error(`ga4 queue ${record['Order ref']}: ${ga4Safe_(err && err.message)}`);
+    }
     return record;
   } finally {
     lock.releaseLock();
@@ -328,6 +363,149 @@ function reconcilePending() {
       console.error(`reconcile ${rec['Order ref']}: ${err.message}`);
     }
   }
+
+  // Read the sheet again (rows may just have turned Paid) and tell Google
+  // Analytics about every queued sale.
+  try {
+    sendQueuedGa4_(sh, sh.getDataRange().getValues());
+  } catch (err) {
+    console.error(`ga4: ${ga4Safe_(err && err.message)}`);
+  }
+}
+
+// ============================================================================
+// Google Analytics — "purchase" sent from here (GA4 Measurement Protocol)
+// ============================================================================
+// Why: the browser's own "purchase" is lost when the buyer blocks Google or
+// closes the tab. Switch: the GA4_API_SECRET Script Property. Nothing personal
+// is ever sent: only order ref, amount, honey, jar size and quantity.
+
+function ga4Secret_() {
+  return (PropertiesService.getScriptProperties().getProperty('GA4_API_SECRET') || '').trim();
+}
+
+function ga4On_() {
+  return ga4Secret_() !== '';
+}
+
+/** The browser's Google Analytics ids, or '' for anything that is not plain digits. */
+function gaIds_(input) {
+  const ga = input && input.ga;
+  const ok = ga !== null && typeof ga === 'object' && !Array.isArray(ga);
+  const pick = (v, pattern) => (typeof v === 'string' && pattern.test(v) ? v : '');
+  return {
+    clientId: ok ? pick(ga.clientId, GA.CLIENT_ID) : '',
+    sessionId: ok ? pick(ga.sessionId, GA.SESSION_ID) : '',
+  };
+}
+
+/** Blank values for whichever of the two id columns this sheet has. */
+function blankGaIds_(header) {
+  const blank = {};
+  [GA.CLIENT, GA.SESSION].forEach((k) => {
+    if (header.indexOf(k) !== -1) blank[k] = '';
+  });
+  return blank;
+}
+
+/** Called once, when a row turns Paid. Only marks the row; sends nothing. */
+function queueGa4_(sh, found, record) {
+  if (found.header.indexOf(GA.SENT) === -1) return; // old sheet: run setup() once
+  if (!ga4On_()) {
+    // Switched off after this order was created: do not keep its ids.
+    if (record[GA.CLIENT] || record[GA.SESSION]) setCells_(sh, found, blankGaIds_(found.header));
+    return;
+  }
+  const keyId = (PropertiesService.getScriptProperties().getProperty('RAZORPAY_KEY_ID') || '').trim();
+  const isTest = /\btest\b/i.test(String(record['Note'] || '')) || keyId.indexOf('rzp_test_') === 0;
+  const update = {};
+  update[GA.SENT] = isTest ? GA.SKIPPED : GA.QUEUED;
+  setCells_(sh, found, isTest ? Object.assign(update, blankGaIds_(found.header)) : update);
+}
+
+function ga4Payload_(record) {
+  const stored = gaIds_({ ga: { clientId: String(record[GA.CLIENT] || ''), sessionId: String(record[GA.SESSION] || '') } });
+  const paidAt = new Date(record['Paid at']).getTime();
+  const product = String(record['Product']);
+  const sku = Object.keys(CATALOGUE).filter((k) => CATALOGUE[k].name === product)[0] || product;
+  const params = {
+    transaction_id: String(record['Order ref']),
+    value: Number(record['Total (INR)']),
+    currency: CONFIG.CURRENCY,
+    engagement_time_msec: 1,
+    items: [{
+      item_id: sku,
+      item_name: product,
+      item_variant: String(record['Size']),
+      price: Number(record['Unit price (INR)']),
+      quantity: Number(record['Quantity']),
+    }],
+  };
+  // A session id only means something next to the client id it came with.
+  if (stored.clientId && stored.sessionId) params.session_id = stored.sessionId;
+  return {
+    // No id from the browser → a fresh random one: the sale is counted, and
+    // linked to no visit.
+    client_id: stored.clientId || randomClientId_(),
+    timestamp_micros: (isFinite(paidAt) ? paidAt : Date.now()) * 1000,
+    consent: { ad_user_data: 'DENIED', ad_personalization: 'DENIED' },
+    events: [{ name: 'purchase', params: params }],
+  };
+}
+
+/** Same shape as a real one: <6 to 10 random digits>.<unix seconds>. */
+function randomClientId_() {
+  return `${100000 + Math.floor(Math.random() * 2147383647)}.${Math.floor(Date.now() / 1000)}`;
+}
+
+function ga4Url_(path) {
+  return `https://www.google-analytics.com${path}?measurement_id=${encodeURIComponent(CONFIG.GA4_MEASUREMENT_ID)}` +
+    `&api_secret=${encodeURIComponent(ga4Secret_())}`;
+}
+
+/** Text that is safe for the sheet and the log: no API secret, no query string, short. */
+function ga4Safe_(text) {
+  let s = String(text == null ? '' : text);
+  const secret = ga4Secret_();
+  if (secret) s = s.split(secret).join('***').split(encodeURIComponent(secret)).join('***');
+  return s.replace(/\?\S*/g, '').slice(0, 120);
+}
+
+/** Sends one event. Returns the value for the "GA4 purchase sent" cell. Never throws. */
+function sendGa4_(payload) {
+  try {
+    const res = UrlFetchApp.fetch(ga4Url_('/mp/collect'), {
+      method: 'post',
+      contentType: 'application/json',
+      payload: JSON.stringify(payload),
+      muteHttpExceptions: true,
+    });
+    const code = res.getResponseCode();
+    if (code >= 200 && code < 300) return Utilities.formatDate(new Date(), CONFIG.TIMEZONE, 'yyyy-MM-dd HH:mm');
+    return `${GA.FAILED}: HTTP ${code}`;
+  } catch (err) {
+    return `${GA.FAILED}: ${ga4Safe_(err && err.message)}`;
+  }
+}
+
+/** Sends every queued row. `data` is the whole sheet, header first. */
+function sendQueuedGa4_(sh, data) {
+  const header = data[0] || [];
+  const c = header.indexOf(GA.SENT);
+  if (c === -1 || !ga4On_()) return;
+
+  for (let r = 1; r < data.length; r++) {
+    if (String(data[r][c] || '') !== GA.QUEUED) continue;
+    const rec = toRecord_(header, data[r]);
+    try {
+      const update = {};
+      update[GA.SENT] = sendGa4_(ga4Payload_(rec));
+      if (update[GA.SENT].indexOf(GA.FAILED) !== 0) Object.assign(update, blankGaIds_(header));
+      setCells_(sh, { rowNumber: r + 1, header: header }, update);
+    } catch (err) {
+      console.error(`ga4 ${rec['Order ref']}: ${ga4Safe_(err && err.message)}`);
+    }
+  }
 }
 
 // ============================================================================
@@ -338,7 +516,7 @@ function setup() {
   prop_('RAZORPAY_KEY_ID');
   prop_('RAZORPAY_KEY_SECRET');
   razorpay_('get', '/orders?count=1'); // fails loudly if the keys are wrong
-  sheet_();
+  ensureColumns_(sheet_());
 
   ScriptApp.getProjectTriggers()
     .filter((t) => t.getHandlerFunction() === 'reconcilePending')
@@ -464,6 +642,14 @@ function sheet_() {
     sh.setFrozenRows(1);
   }
   return sh;
+}
+
+/** Adds, at the right of the header row, any column of COLUMNS an older sheet lacks. */
+function ensureColumns_(sh) {
+  const header = header_(sh);
+  const missing = COLUMNS.filter((name) => header.indexOf(name) === -1);
+  if (!missing.length) return;
+  sh.getRange(1, header.length + 1, 1, missing.length).setValues([missing]).setFontWeight('bold');
 }
 
 function header_(sh) {
