@@ -141,7 +141,7 @@ function makeWorld(overrides = {}) {
       newTrigger: (fn) => ({ timeBased: () => ({ everyMinutes: () => ({ create: () => triggers.push({ getHandlerFunction: () => fn }) }) }) }),
     },
   });
-  vm.runInContext(`${code}\n;globalThis.__api = { doPost, reconcilePending, setup, CONFIG, CATALOGUE, STATES };`, ctx);
+  vm.runInContext(`${code}\n;globalThis.__api = { doPost, reconcilePending, setup, ga4Validate, CONFIG, CATALOGUE, STATES };`, ctx);
   const api = ctx.__api;
   const post = (body) => JSON.parse(api.doPost({ postData: { contents: JSON.stringify(body) } }).s);
   const rows = () => {
@@ -593,6 +593,120 @@ test('ga4: a new sheet gets the three columns', () => {
   const w = makeWorld();
   w.api.setup();
   assert.deepEqual(w.sheet.rows[0], [...OLD_COLUMNS, ...GA_COLUMNS]);
+});
+
+test('ga4: Google being down never breaks the order, and the row is retried', () => {
+  const w = gaWorld();
+  w.gaDown = true;
+  const c = w.post({ ...validOrder(), ga: GA_IDS });
+  assert.equal(payAndVerify(w, c).ok, true);
+  assert.equal(w.rows()[0]['Status'], 'Paid');
+  assert.equal(w.mail.length, 2);
+  w.api.reconcilePending();
+  w.api.reconcilePending();
+  let [row] = w.rows();
+  assert.equal(row['GA4 purchase sent'], 'FAILED: timeout');
+  assert.equal(row['GA client id'], GA_IDS.clientId, 'ids are kept for the retry');
+  assert.equal(row['GA session id'], GA_IDS.sessionId);
+  assert.equal(w.ga.length, 0);
+
+  w.gaDown = false;
+  w.api.reconcilePending();
+  w.api.reconcilePending();
+  assert.equal(w.ga.length, 1);
+  assert.equal(w.ga[0].body.client_id, GA_IDS.clientId);
+  assert.equal(w.ga[0].body.events[0].params.session_id, GA_IDS.sessionId);
+  [row] = w.rows();
+  assert.match(row['GA4 purchase sent'], STAMP);
+  assert.equal(row['GA client id'], '');
+  assert.equal(row['GA session id'], '');
+  assert.equal(w.mail.length, 2);
+});
+
+test('ga4: rows older than 72 hours are given up, not sent', () => {
+  const w = gaWorld();
+  for (let i = 0; i < 3; i++) payAndVerify(w, w.post({ ...validOrder(), ga: GA_IDS }));
+  const h = w.sheet.rows[0];
+  const set = (r, k, v) => { w.sheet.rows[r][h.indexOf(k)] = v; };
+  set(1, 'GA4 purchase sent', 'FAILED: timeout');
+  set(1, 'Paid at', new Date(Date.now() - 73 * 36e5));
+  set(2, 'Paid at', new Date(Date.now() - 73 * 36e5));
+  const stillInTime = new Date(Date.now() - 71 * 36e5);
+  set(3, 'GA4 purchase sent', 'FAILED: HTTP 500');
+  set(3, 'Paid at', stillInTime);
+
+  w.api.reconcilePending();
+  w.api.reconcilePending();
+  const rows = w.rows();
+  assert.equal(rows[0]['GA4 purchase sent'], 'GAVE UP: FAILED: timeout');
+  assert.equal(rows[1]['GA4 purchase sent'], 'GAVE UP: QUEUED');
+  for (const row of rows) {
+    assert.equal(row['GA client id'], '');
+    assert.equal(row['GA session id'], '');
+  }
+  assert.equal(w.ga.length, 1, 'only the row still inside 72 hours is sent');
+  assert.equal(w.ga[0].body.timestamp_micros, stillInTime.getTime() * 1000);
+  assert.match(rows[2]['GA4 purchase sent'], STAMP);
+});
+
+test('ga4: first deploy never sends history', () => {
+  const w = makeWorld({ RAZORPAY_KEY_ID: GA_KEY_ID });
+  for (let i = 0; i < 3; i++) payAndVerify(w, w.post({ ...validOrder(), ga: GA_IDS }));
+  w.props.GA4_API_SECRET = 'test_secret';                // the owner switches it on
+  w.api.setup();
+  w.api.reconcilePending();
+  w.api.reconcilePending();
+  assert.equal(w.ga.length, 0);
+  assert.deepEqual(w.rows().map((r) => r['GA4 purchase sent']), ['', '', '']);
+});
+
+test('ga4: abandoned orders lose their ids', () => {
+  const w = gaWorld();
+  w.post({ ...validOrder(), ga: GA_IDS });
+  const h = w.sheet.rows[0];
+  assert.equal(w.rows()[0]['GA client id'], GA_IDS.clientId);
+  w.sheet.rows[1][h.indexOf('Created at')] = new Date(Date.now() - 49 * 36e5);
+  w.api.reconcilePending();
+  const [row] = w.rows();
+  assert.equal(row['Status'], 'Abandoned');
+  assert.equal(row['GA client id'], '');
+  assert.equal(row['GA session id'], '');
+  assert.equal(row['GA4 purchase sent'], '');
+  assert.equal(w.ga.length, 0);
+});
+
+test('ga4Validate sends a fixed sample to the debug endpoint and never touches the sheet', () => {
+  const w = gaWorld();
+  payAndVerify(w, w.post({ ...validOrder(), ga: GA_IDS }));
+  const before = JSON.stringify(w.sheet.rows);
+  w.api.ga4Validate();
+  assert.equal(w.ga.length, 1);
+  const { url, body } = w.ga[0];
+  assert.ok(url.startsWith('https://www.google-analytics.com/debug/mp/collect?'));
+  assert.equal(body.client_id, '1111111111.1700000000');
+  const ev = body.events[0];
+  assert.equal(ev.name, 'purchase');
+  assert.equal(ev.params.transaction_id, 'VALIDATE-ONLY');
+  assert.equal(ev.params.session_id, '1700000000');
+  assert.equal(ev.params.items.length, 1);
+  assert.ok(Math.abs(body.timestamp_micros / 1000 - Date.now()) < 60000, 'uses the current time');
+  assert.equal(JSON.stringify(w.sheet.rows), before);
+  const log = w.logs.join('\n');
+  assert.match(log, /validationMessages/);
+  assert.match(log, /https:\/\/www\.google-analytics\.com\/debug\/mp\/collect(?!\?)/);
+  assert.ok(!log.includes('test_secret'), 'the log never shows the secret');
+
+  // Rollout runs it before the secret exists: it must still check the format.
+  const early = makeWorld();
+  early.api.ga4Validate();
+  assert.equal(early.ga.length, 1);
+  assert.ok(!early.sheet.inserted, 'no sheet is created or read');
+  assert.match(early.logs.join('\n'), /GA4_API_SECRET is not set/);
+
+  const down = gaWorld();                                // a failure is logged, not thrown
+  down.gaDown = (u) => `Address unavailable: ${u}`;
+  down.api.ga4Validate();
+  assert.ok(!down.logs.join('\n').includes('test_secret'));
 });
 
 test('config: GA4 measurement id matches the website', () => {

@@ -40,6 +40,7 @@ const CONFIG = {
   SITE_URL: 'https://www.apicare.co.in',
   WHATSAPP: '+91 79080 90298',
   GA4_MEASUREMENT_ID: 'G-V6JJSE8GGH', // must match analytics.ga4Id in src/data/site.js
+  GA4_MAX_AGE_HOURS: 72, // Google Analytics accepts a sale up to 72 hours after it happened
 };
 
 // Prices are set here, never taken from the browser. Must match the
@@ -74,7 +75,8 @@ const COLUMNS = [
 const STATUS = { PENDING: 'Awaiting payment', PAID: 'Paid', ABANDONED: 'Abandoned' };
 
 // The three Google Analytics columns. "GA4 purchase sent" holds: blank (never
-// queued), QUEUED, a time (sent), "FAILED: why" or "SKIPPED: test".
+// queued), QUEUED, a time (sent), "FAILED: why" (tried again every 10 minutes),
+// "GAVE UP: why" (still failing after 72 hours) or "SKIPPED: test".
 // The two ids come from the buyer's browser and are blanked once used.
 const GA = {
   CLIENT: 'GA client id',
@@ -83,6 +85,7 @@ const GA = {
   QUEUED: 'QUEUED',
   SKIPPED: 'SKIPPED: test',
   FAILED: 'FAILED',
+  GAVE_UP: 'GAVE UP',
   CLIENT_ID: /^\d{1,20}\.\d{1,20}$/,
   SESSION_ID: /^\d{1,20}$/,
 };
@@ -357,7 +360,10 @@ function reconcilePending() {
       if (paid) {
         settle_(orderId, paid.id);
       } else if (now - new Date(rec['Created at']).getTime() > CONFIG.ABANDON_AFTER_HOURS * 36e5) {
-        setCells_(sh, { rowNumber: r + 1, header: header }, { 'Status': STATUS.ABANDONED });
+        // An order that was never paid has no use for the buyer's Google Analytics ids.
+        const hasIds = rec[GA.CLIENT] || rec[GA.SESSION];
+        setCells_(sh, { rowNumber: r + 1, header: header },
+          Object.assign({ 'Status': STATUS.ABANDONED }, hasIds ? blankGaIds_(header) : {}));
       }
     } catch (err) {
       console.error(`reconcile ${rec['Order ref']}: ${err.message}`);
@@ -458,23 +464,66 @@ function randomClientId_() {
   return `${100000 + Math.floor(Math.random() * 2147383647)}.${Math.floor(Date.now() / 1000)}`;
 }
 
-function ga4Url_(path) {
+function ga4Url_(path, secret) {
   return `https://www.google-analytics.com${path}?measurement_id=${encodeURIComponent(CONFIG.GA4_MEASUREMENT_ID)}` +
-    `&api_secret=${encodeURIComponent(ga4Secret_())}`;
+    `&api_secret=${encodeURIComponent(secret)}`;
+}
+
+/** Removes the API secret from any text. */
+function ga4Scrub_(text) {
+  const s = String(text == null ? '' : text);
+  const secret = ga4Secret_();
+  return secret ? s.split(secret).join('***').split(encodeURIComponent(secret)).join('***') : s;
 }
 
 /** Text that is safe for the sheet and the log: no API secret, no query string, short. */
 function ga4Safe_(text) {
-  let s = String(text == null ? '' : text);
-  const secret = ga4Secret_();
-  if (secret) s = s.split(secret).join('***').split(encodeURIComponent(secret)).join('***');
-  return s.replace(/\?\S*/g, '').slice(0, 120);
+  return ga4Scrub_(text).replace(/\?\S*/g, '').slice(0, 120);
+}
+
+/**
+ * Run by hand from the editor (choose ga4Validate → Run), then read the log.
+ * Sends one made-up purchase to Google's checking address, which says whether
+ * the format is right and records nothing. It does not read or write the
+ * sheet. Google does not check the API secret here, so this works before the
+ * secret exists. Expected log: {"validationMessages": []}
+ */
+function ga4Validate() {
+  const sku = Object.keys(CATALOGUE)[0];
+  const size = Object.keys(CATALOGUE[sku].sizes)[0];
+  const price = CATALOGUE[sku].sizes[size];
+  const record = {
+    'Order ref': 'VALIDATE-ONLY',
+    'Paid at': new Date(),
+    'Product': CATALOGUE[sku].name,
+    'Size': size,
+    'Unit price (INR)': price,
+    'Quantity': 1,
+    'Total (INR)': price,
+  };
+  record[GA.CLIENT] = '1111111111.1700000000';
+  record[GA.SESSION] = '1700000000';
+
+  const path = '/debug/mp/collect';
+  if (!ga4On_()) console.log('GA4_API_SECRET is not set yet. That is fine here: this only checks the format.');
+  try {
+    const res = UrlFetchApp.fetch(ga4Url_(path, ga4Secret_() || 'not-set'), {
+      method: 'post',
+      contentType: 'application/json',
+      payload: JSON.stringify(ga4Payload_(record)),
+      muteHttpExceptions: true,
+    });
+    console.log(`https://www.google-analytics.com${path} answered HTTP ${res.getResponseCode()}:`);
+    console.log(ga4Scrub_(res.getContentText()).slice(0, 2000));
+  } catch (err) {
+    console.log(`Could not reach https://www.google-analytics.com${path}: ${ga4Safe_(err && err.message)}`);
+  }
 }
 
 /** Sends one event. Returns the value for the "GA4 purchase sent" cell. Never throws. */
 function sendGa4_(payload) {
   try {
-    const res = UrlFetchApp.fetch(ga4Url_('/mp/collect'), {
+    const res = UrlFetchApp.fetch(ga4Url_('/mp/collect', ga4Secret_()), {
       method: 'post',
       contentType: 'application/json',
       payload: JSON.stringify(payload),
@@ -494,12 +543,22 @@ function sendQueuedGa4_(sh, data) {
   const c = header.indexOf(GA.SENT);
   if (c === -1 || !ga4On_()) return;
 
+  const now = Date.now();
   for (let r = 1; r < data.length; r++) {
-    if (String(data[r][c] || '') !== GA.QUEUED) continue;
+    // Only rows this script queued, or whose last try failed. Old Paid rows
+    // have a blank cell and are never sent.
+    const state = String(data[r][c] || '');
+    if (state !== GA.QUEUED && state.indexOf(GA.FAILED) !== 0) continue;
     const rec = toRecord_(header, data[r]);
     try {
       const update = {};
-      update[GA.SENT] = sendGa4_(ga4Payload_(rec));
+      const paidAt = new Date(rec['Paid at']).getTime();
+      if (isFinite(paidAt) && now - paidAt > CONFIG.GA4_MAX_AGE_HOURS * 36e5) {
+        update[GA.SENT] = `${GA.GAVE_UP}: ${state}`.slice(0, 160); // too old for Google to accept
+      } else {
+        update[GA.SENT] = sendGa4_(ga4Payload_(rec));
+      }
+      // Keep the ids only while another try is coming.
       if (update[GA.SENT].indexOf(GA.FAILED) !== 0) Object.assign(update, blankGaIds_(header));
       setCells_(sh, { rowNumber: r + 1, header: header }, update);
     } catch (err) {
