@@ -18,7 +18,7 @@
 import BaseLayout from '../layouts/BaseLayout.astro';
 import { getAvailableHoney } from '../data/honey.js';
 import { indianStates } from '../data/india.js';
-import { site, shop, policies } from '../data/site.js';
+import { site, shop, policies, analytics } from '../data/site.js';
 
 const products = getAvailableHoney().map((h) => ({
   sku: h.slug,
@@ -34,6 +34,7 @@ const config = {
   deliveryDays: shop.deliveryDays,
   whatsapp: shop.whatsapp,
   brand: site.name,
+  ga4Id: analytics.ga4Id,
   products,
 };
 
@@ -263,6 +264,8 @@ const termsHref = policies.find((p) => p.href === '/terms')?.href ?? '/terms';
 </BaseLayout>
 
 <script>
+  import { watchGaIds } from '../lib/ga-ids.js';
+
   type Size = { weight: string; price: number; image: string };
   type Product = { sku: string; name: string; image: string; sizes: Size[] };
   type Config = {
@@ -271,6 +274,7 @@ const termsHref = policies.find((p) => p.href === '/terms')?.href ?? '/terms';
     deliveryDays: number;
     whatsapp: string;
     brand: string;
+    ga4Id: string;
     products: Product[];
   };
   type Created = {
@@ -281,6 +285,9 @@ const termsHref = policies.find((p) => p.href === '/terms')?.href ?? '/terms';
     keyId: string;
     description: string;
     prefill: { name: string; email: string; contact: string };
+    // true → the order server sends "purchase" to Google Analytics itself,
+    // so this page must not send it too (one sender, no double count).
+    serverPurchase?: boolean;
   };
 
   const config: Config = JSON.parse(document.getElementById('checkout-config')!.textContent || '{}');
@@ -377,7 +384,11 @@ const termsHref = policies.find((p) => p.href === '/terms')?.href ?? '/terms';
   // Funnel on this page: begin_checkout → add_shipping_info (form sent)
   // → add_payment_info (Razorpay opened) → purchase (payment verified).
   // Only product data goes to analytics, never the customer's details.
+  // purchase is sent by the order server once it is switched on there; this
+  // page then only hands over the Google Analytics ids of this visit, so
+  // the sale is credited to the right source. See src/lib/ga-ids.js.
   const track = (name: string, params: object) => (window as any).apicareTrack?.(name, params);
+  const gaIds = watchGaIds(window, config.ga4Id);
   function cart() {
     const s = selectedSize();
     const q = quantity();
@@ -476,7 +487,9 @@ const termsHref = policies.find((p) => p.href === '/terms')?.href ?? '/terms';
     let created = lastCreated?.key === key ? lastCreated.data : null;
     if (!created) {
       setStatus('Saving your order…');
-      created = (await post({ action: 'create', ...order })) as Created;
+      // `ga` is a plain read (never waits), and is kept out of `order`, which
+      // is the key for re-using the Razorpay order above.
+      created = (await post({ action: 'create', ...order, ga: gaIds.current() })) as Created;
       lastCreated = { key, data: created };
     }
     await loadRazorpay();
@@ -499,7 +512,10 @@ const termsHref = policies.find((p) => p.href === '/terms')?.href ?? '/terms';
         // purchase uses the server's amount, not the page's, and the order
         // ref as transaction_id, so GA4 de-duplicates repeats and the event
         // joins to the Orders sheet row.
-        const sendPurchase = () =>
+        // When the order server said it sends purchase itself, this page
+        // stays silent: one sender, so the sale is never counted twice.
+        const sendPurchase = () => {
+          if (created!.serverPurchase === true) return;
           track('purchase', {
             ecommerce: {
               transaction_id: created!.ref,
@@ -509,6 +525,7 @@ const termsHref = policies.find((p) => p.href === '/terms')?.href ?? '/terms';
               items: [{ item_id: order.sku, item_name: product().name, item_variant: order.size, price: selectedSize().price, quantity: order.quantity }],
             },
           });
+        };
         try {
           const v = await post({ action: 'verify', ...resp });
           sendPurchase();

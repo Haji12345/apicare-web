@@ -1,6 +1,6 @@
 # ApiCare tracking plan
 
-Owner: ApiCare (apicarebusiness@gmail.com), maintained by Nikhil Pradhan · Property: GA4 `G-V6JJSE8GGH` · Last updated: 25 Nov 2026
+Owner: ApiCare (apicarebusiness@gmail.com), maintained by Nikhil Pradhan · Property: GA4 `G-V6JJSE8GGH` · Last updated: 12 Dec 2026
 
 This file is the contract between the business questions and the code.
 Every event below exists because it answers a question. If an event stops
@@ -52,7 +52,7 @@ always `INR`. `item_id` is the honey slug everywhere (e.g. `zitlang-pakyong`).
 | `add_shipping_info` | checkout form passes validation and is sent | `value`, `items`, `shipping_tier` | `src/pages/checkout.astro` |
 | `add_payment_info` | Razorpay window opens | `value`, `items`, `payment_type` | `src/pages/checkout.astro` |
 | `payment_window_closed` | customer closes Razorpay without paying | `order_ref` | `src/pages/checkout.astro` |
-| `purchase` | Razorpay reports success; sent after the server verify call (or its failure, since money has moved) | `transaction_id` = order ref, `value` = server amount, `items` | `src/pages/checkout.astro` |
+| `purchase` | sent by the order server within 10 minutes of a payment settling (GA4 Measurement Protocol); the browser sends it only while the server switch is off | `transaction_id` = order ref, `value` = server amount, `items` | `order-pipeline/Code.gs` (server); `src/pages/checkout.astro` (browser, while the switch is off) |
 | `generate_lead` | contact, newsletter or notify-me form succeeds | `lead_type` | `src/layouts/BaseLayout.astro` |
 | `consent_update` | visitor makes a cookie choice | `consent_analytics`, `consent_marketing` | `src/layouts/BaseLayout.astro` (dataLayer only: a GTM trigger that loads Clarity; not sent to GA4) |
 
@@ -60,6 +60,32 @@ Automatic and enhanced-measurement events (`page_view`, `session_start`,
 `first_visit`, `user_engagement`, `scroll`, `click`) come from GA4 itself.
 
 Key events in GA4: `purchase` (set). Candidate: `generate_lead`.
+
+### How `purchase` is sent
+
+The switch is one Script Property on the order server, `GA4_API_SECRET`
+(see `order-pipeline/README.md`). Each order has exactly one sender. It is
+chosen when the order is created, from the switch at that moment, and noted
+in the order row, so flipping the switch while someone is paying changes
+nothing for that order.
+
+- **Switch on:** the server tells the checkout page it owns the sale
+  (`serverPurchase: true`) and notes `WHEN PAID` in the row's "GA4 purchase
+  sent" column; the page does not send `purchase` itself. When the payment
+  settles the row becomes `QUEUED`. The server's 10-minute run then sends
+  `purchase` to GA4 and writes the time in that column. A blocked or closed
+  browser can no longer lose an order.
+- **Switch off** (property deleted): the browser sends `purchase`, as it
+  did before 12 Dec 2026.
+- **Link to the visit:** when Google Analytics is running in the buyer's
+  browser, the checkout page passes that visit's GA client id and session
+  id to the server (`src/lib/ga-ids.js`), so GA4 credits the order to its
+  source. Without them the server uses a fresh random id: the order is
+  counted and linked to no visit.
+- **Never sent:** test orders (the Note contains the word "test", or the
+  Razorpay key is a test key) and orders paid before the switch went on.
+- **A failed send** is tried again every 10 minutes for 72 hours, which is
+  the latest GA4 accepts an event. After that the row says `GAVE UP`.
 
 ## 3. Consent (Google Consent Mode v2)
 
@@ -82,18 +108,30 @@ Key events in GA4: `purchase` (set). Candidate: `generate_lead`.
   benefit here, while Google says they still carry IP address and user
   agent. If the mode
   changes, update the analytics line in the privacy policy too.
+- **Orders are counted whatever the cookie choice.** The server sends
+  `purchase` for every paid order. For a buyer who chose "Only necessary"
+  (or whose browser has no GA cookie) the checkout page passes no ids, so
+  the sale is counted with a random id and is not linked to their visit.
+  Decided by the owner on 12 Dec 2026; the privacy policy says so. The
+  server always sends `ad_user_data` and `ad_personalization` as denied.
 
 ## 4. Governance rules
 
 1. **No personal data in analytics.** Never send names, emails, phones or
    addresses to GA4 or Clarity. GA4 joins to the Orders sheet on
-   `transaction_id` only.
+   `transaction_id` only. The server's `purchase` carries only the order
+   ref, amount, honey, jar size and quantity. The GA client id and session
+   id are kept in the Orders sheet only until the purchase is sent, then
+   blanked (also when the order is abandoned or given up).
 2. **The Orders sheet is the source of truth for orders and revenue.**
    GA4 is for behaviour and funnels.
 3. **Reconcile weekly**: paid orders in the sheet vs `purchase` in GA4.
-   Expect GA4 to be lower (ad blockers, consent refusals, closed tabs).
-   Investigate if the gap moves sharply.
-4. **Test orders are marked** in the sheet's Note column and excluded.
+   With the server switch on they should match. Every real Paid row should
+   show a time in "GA4 purchase sent"; look into any `FAILED`, `GAVE UP` or
+   `SKIPPED` (a real order whose Note has the word "test" is skipped too).
+   With the switch off, expect GA4 to be lower (ad blockers, closed tabs).
+4. **Test orders are marked** in the sheet's Note column with the word
+   "test" and excluded. The server does not send them to GA4.
 5. **Internal traffic** is filtered with GA4's internal-traffic data filter.
 6. New events are added here first, then in code.
 
@@ -113,11 +151,25 @@ Google Tag Manager container `GTM-53BPRNMB` has been live since 8 Nov 2026
 The hard-coded GA4 path in `BaseLayout.astro` stays as a fallback for
 when `gtmId` is empty.
 
+While the server switch is on, the checkout page pushes no `purchase` to
+the dataLayer, so the "GA4 ecommerce event" tag never sees one. `purchase`
+reaches GA4 from the order server instead, not through Tag Manager. The
+tag's `purchase` trigger stays in place for when the switch is off.
+
 ## 6. Known gaps
 
-- GA4 missed 1 of 3 real orders in the baseline window. Fix: send
-  `purchase` from the server (GA4 Measurement Protocol, from
-  `order-pipeline/Code.gs` when a payment settles).
+- **Missed orders (fix built 12 Dec 2026, not switched on yet).** From
+  1 Oct to 10 Dec 2026 the Orders sheet had 9 real paid orders and GA4
+  showed 5. `purchase` was sent only by the buyer's browser, so a blocked
+  or silent browser lost the order. Fix: the order server sends `purchase`
+  (section 2, "How `purchase` is sent"). Switched on: *(date to be added)*.
+  Orders missed before the switch are not sent later; the Orders sheet
+  stays the record for them.
+- What the fix does not cover: visitors whose browsers block Google stay
+  invisible as visitors (only their orders are counted); orders counted
+  without ids show no source in GA4; and if a send succeeds but writing
+  the sheet cell fails, the next run sends again (rare; it would show as a
+  doubled order in the weekly check).
 - No raw-data warehouse yet. Next: GA4 → BigQuery export.
 - To check in GA4 Admin: `lead_type` and `order_ref` registered as
   event-scoped custom dimensions (otherwise they don't show in reports);
